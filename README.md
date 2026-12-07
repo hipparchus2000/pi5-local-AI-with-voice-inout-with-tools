@@ -3,7 +3,7 @@ Talk to a Pi. It talks back. No cloud, no subscription, no data leaving the hous
 An offline, voice-controlled assistant that runs entirely on a Raspberry Pi 5 — speech in, speech out, with a local LLM that can actually do things. Ask it to manage your todo list, and it does: it calls a tool, updates a plain-text file, and tells you what it did.
 > Mic → Whisper → Qwen → Piper → your TV speakers.  
 > About 9–15 seconds, speech to end of reply.
-![System diagram](pi-voice-system-diagram.png)
+![System diagram](pi5_speech_io_ai_tools_block_diagram.png)
 Why this exists
 Cloud voice assistants are fast, but they send your voice to someone else's server. This one doesn't. Everything — speech recognition, the language model, and speech synthesis — runs on the Pi in your living room, on a £60-ish board, using about as much power as a light bulb.
 It also turns out to be a genuinely useful way to manage a todo list when your hands are busy.
@@ -81,7 +81,7 @@ Project layout
 ├── install_llama_cpp.sh           # build llama.cpp for the Pi 5
 ├── list_audio.sh                  # USB mic debugging
 ├── todo.txt                       # the todo list (plain text, not committed)
-├── pi-voice-system-diagram.png    # system diagram (above)
+├── pi5_speech_io_ai_tools_block_diagram.png    # system diagram (above)
 └── .gitignore                     # keeps models, venv and todo.txt out of git
 ```
 Known quirks (honest notes)
