@@ -43,13 +43,17 @@ Two terminals. First, the LLM server:
 ```bash
 ./run_llama_server.sh
 ```
+
 Then, in the other terminal, the voice loop:
+
 ```bash
 ./voice_pipeline_with_tools.sh
 ```
+
 Just speak. It waits for silence before answering, so there's no need to rush — mumble first, think, then speak.
 A typical exchange
 Note the second todo request is much faster — that's the LLM prompt cache kicking in:
+
 ```
 $ ./voice_pipeline_with_tools.sh
 
@@ -85,15 +89,6 @@ Project layout
 ├── pi5_speech_io_ai_tools_block_diagram.png    # system diagram (above)
 └── .gitignore                     # keeps models, venv and todo.txt out of git
 ```
-Known quirks (honest notes)
-NVMe: the SK hynix BC501A drive in my Pi drops off after ~750 MB of sustained writes. Resumable downloads and write-pacing help; it's a drive quirk, not a software bug.
-HDMI: switching the TV away from the Pi can drop Pi Connect screen sharing. The voice pipeline keeps working — only the remote screen goes.
-Login: Pi Connect screen sharing needs a local desktop login (autologin is off). The remote shell works without one.
-Ideas for next
-Read a temperature / humidity sensor and answer "how warm is it in here?"
-Switch a light or a plug on and off by voice
-Read the calendar out loud in the morning
-A bigger model on a PC with a GPU — same script, much faster
-Author
+
+
 Jeff Davies — hipparchus2000@gmail.com
-Built through a lot of trial and error, mostly on a Raspberry Pi 5 in Aberystwyth.
