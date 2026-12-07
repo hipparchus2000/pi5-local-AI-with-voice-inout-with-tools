@@ -1,3 +1,4 @@
+![System diagram](localVoiceAssistantForRPi5.png)
 🎙️ Local AI Voice Assistant on a Raspberry Pi 5
 Talk to a Pi. It talks back. No cloud, no subscription, no data leaving the house.
 An offline, voice-controlled assistant that runs entirely on a Raspberry Pi 5 — speech in, speech out, with a local LLM that can actually do things. Ask it to manage your todo list, and it does: it calls a tool, updates a plain-text file, and tells you what it did.
