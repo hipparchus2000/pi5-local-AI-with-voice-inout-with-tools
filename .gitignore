@@ -1,0 +1,12 @@
+*.gguf
+**/*.gguf
+*.wav
+huggingface_cache
+llama.cpp
+voices
+
+!*.sh
+!**/*.sh
+!*.py
+!**/*.py
+
