@@ -48,5 +48,26 @@ if [ ! -f "$MODEL" ]; then
     exit 1
 fi
 
-exec "$SERVER" -m "$MODEL" -c 2048 -t 4 --port 8080
+# --no-mmap --mlock: load the WHOLE model into RAM at startup.
+#
+# By default llama-server memory-maps the .gguf: the weights stay on
+# disk and are paged in on demand, a bit at a time, on every token.
+# On an NVMe that is fast enough not to notice; on an SD card (e.g.
+# a Pi 500, which has no NVMe slot) those page-ins run at ~10-20 MB/s
+# and every reply re-reads the model -- that is the slowness.
+# --no-mmap makes llama.cpp read the entire file into memory when
+# the server starts instead of mapping it, and --mlock then locks
+# those pages in RAM so they can never be swapped or paged back out.
+# Either flag alone is only half the fix: --mlock without --no-mmap
+# still faults pages in lazily on first use, and --no-mmap without
+# --mlock leaves the loaded weights swappable.
+# RAM cost: ~1 GB for Qwen2.5-1.5B Q4_K_M on an 8 GB Pi -- check
+# `free -h` first. Startup takes longer (one full read of the file);
+# every turn after that runs from RAM.
+#
+# If the model still has to live on slow storage, the better fix is
+# faster storage, not more flags: a USB 3 SSD on the Pi 500 (no NVMe
+# slot, but USB 3 is ~400 MB/s) with the .gguf on it -- point MODEL
+# at the SSD path above.
+exec "$SERVER" -m "$MODEL" -c 2048 -t 4 --no-mmap --mlock --port 8080
 

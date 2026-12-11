@@ -1,5 +1,6 @@
 import os
 import sys
+import io
 import json
 import subprocess
 import requests
@@ -10,6 +11,23 @@ import time
 import contextlib
 import pyaudio
 from faster_whisper import WhisperModel
+
+# numpy is used for the per-frame audio maths (_downsample / _rms).
+# The pure-Python versions of those two functions loop over every
+# sample in Python and steal a noticeable share of the Pi's 4 cores
+# from llama-server; the numpy versions do the same work in C.
+# If numpy is not installed the script still works -- it prints a
+# warning once and falls back to the slow pure-Python path.
+# Install it on the Pi with: pip install numpy
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - missing-numpy path
+    np = None
+    print(
+        "WARNING: numpy is not installed -- audio downsampling and RMS "
+        "will use the slow pure-Python path. Run: pip install numpy",
+        file=sys.stderr,
+    )
 
 # Configuration
 LLAMA_SERVER_URL = "http://localhost:8080/v1/chat/completions"
@@ -23,7 +41,17 @@ TODO_FILE = os.path.join(BASE_DIR, "todo.txt")
 # them back on.
 ENABLE_FILE_TOOLS = False
 
+# "base.en" is the default: accurate enough for short commands at
+# ~2 s per utterance on a Pi 5. "tiny.en" is the one-line swap if
+# transcription is the slow leg -- roughly 2-3x faster, but it
+# mishears more, especially names and mumbling. "small.en" is more
+# accurate than base.en and noticeably slower; not recommended here.
 WHISPER_MODEL_SIZE = "base.en"
+WHISPER_CPU_THREADS = 4  # use all 4 Pi cores for transcription
+# The recorded utterance is kept in memory (see _AUDIO_WAV_BYTES)
+# instead of being written to disk every turn, so the SD card is
+# never touched for it. AUDIO_FILE is only a fallback name, used if
+# the in-memory path ever fails.
 AUDIO_FILE = "temp_input.wav"
 
 # Voice-activity settings -- tune these to your mic/room.
@@ -35,7 +63,10 @@ MAX_SECONDS = 30        # give up on one utterance after this long
 SAMPLE_RATE = 16000     # rate Whisper wants; the mic stream may run faster
 FRAMES_PER_BUFFER = 1024
 
-stt = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
+stt = WhisperModel(
+    WHISPER_MODEL_SIZE, device="cpu", compute_type="int8",
+    cpu_threads=WHISPER_CPU_THREADS,
+)
 
 # --- 1. DEFINE LOCAL TOOLS ---
 
@@ -260,6 +291,77 @@ def _find_mic_index(pa):
             return i
     return None
 
+def _input_devices(pa):
+    """All input devices as (index, name) pairs, in PyAudio order."""
+    devices = []
+    for i in range(pa.get_device_count()):
+        info = pa.get_device_info_by_index(i)
+        if info.get("maxInputChannels", 0) > 0:
+            devices.append((i, info["name"]))
+    return devices
+
+def _find_mic_index_or_single(pa):
+    """Name match if there is one, else the only input device.
+
+    Used by the retry loop in _open_mic: a mic that appears late
+    (or one whose name doesn't match "UACDemo"/"USB Audio", e.g. on
+    a Pi 500) is still picked up, provided it is the only input.
+    Returns None when there is no match and not exactly one input.
+    """
+    matched = _find_mic_index(pa)
+    if matched is not None:
+        return matched
+    inputs = _input_devices(pa)
+    if len(inputs) == 1:
+        return inputs[0][0]
+    return None
+
+def _choose_mic_index(pa):
+    """Pick the mic to use at startup.
+
+    - If exactly one input device exists, use it automatically --
+      this is the Pi 500 case, where the mic's name doesn't match
+      "UACDemo" / "USB Audio" and the old code found nothing.
+    - If several exist, list them and ask the user to pick one by
+      number. The name-matched mic (if any) is the default, so
+      pressing Enter takes it; otherwise the first device is the
+      default. The prompt only appears when there is more than one
+      input to choose between -- with a single input there is
+      nothing to ask, so it is used silently and an unattended /
+      auto-started run is never left waiting at a prompt.
+    Returns an input device index, or None if there are no inputs
+    at all right now (the caller then waits and retries).
+    """
+    inputs = _input_devices(pa)
+    if not inputs:
+        return None
+    matched = _find_mic_index(pa)
+    if len(inputs) == 1:
+        if matched is None:
+            print(f"Using the only input device: {inputs[0][1]}")
+        return inputs[0][0]
+    print("Input devices:")
+    for n, (i, name) in enumerate(inputs, 1):
+        mark = " (default)" if matched is not None and i == matched else ""
+        print(f"  {n}: {name}{mark}")
+    default = 1
+    if matched is not None:
+        default = next(n for n, (i, _name) in enumerate(inputs, 1) if i == matched)
+    while True:
+        try:
+            choice = input(
+                f"Choose a microphone [1-{len(inputs)}] "
+                f"(default {default}): "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nNo microphone chosen.")
+            return None
+        if choice == "":
+            return inputs[default - 1][0]
+        if choice.isdigit() and 1 <= int(choice) <= len(inputs):
+            return inputs[int(choice) - 1][0]
+        print(f"Please enter a number from 1 to {len(inputs)}.")
+
 def _open_mic(pa, mic_index, max_attempts=30, wait_seconds=2):
     """Open the mic, retrying if it is busy or not there yet.
 
@@ -273,10 +375,14 @@ def _open_mic(pa, mic_index, max_attempts=30, wait_seconds=2):
     for attempt in range(1, max_attempts + 1):
         try:
             with _silence_stderr():
-                # Re-find the mic each time: it may have been unplugged
-                # and plugged back in (possibly at a different index)
-                # while we were waiting.
-                mic_index = _find_mic_index(pa)
+                # Re-find the mic each time ONLY if no mic was chosen
+                # at startup (mic_index None): it may have been
+                # unplugged and plugged back in (possibly at a
+                # different index) while we were waiting. A mic the
+                # user picked by number is kept as-is -- re-finding
+                # by name would silently discard their choice.
+                if mic_index is None:
+                    mic_index = _find_mic_index_or_single(pa)
                 stream, stream_rate = _open_mic_stream(pa, mic_index)
             if attempt > 1:
                 print("Mic is back -- listening.")
@@ -340,25 +446,66 @@ def _open_mic_stream(pa, mic_index):
             continue
     raise OSError("Could not open the mic at any of 48000/44100/32000/16000 Hz")
 
-def _downsample(data, factor):
-    """Downsample 16-bit mono audio by `factor` (nearest-sample)."""
+def _downsample_py(data, factor):
+    """Pure-Python downsample (fallback when numpy is missing).
+
+    Downsample 16-bit mono audio by `factor` (nearest-sample).
+    Identical results to _downsample, just much slower.
+    """
     if factor == 1:
         return data
     samples = struct.unpack("<%dh" % (len(data) // 2), data)
     out = [samples[int(i * factor)] for i in range(int(len(samples) / factor))]
     return struct.pack("<%dh" % len(out), *out)
 
-def _rms(data):
+def _rms_py(data):
+    """Pure-Python RMS (fallback when numpy is missing)."""
     if len(data) < 2:
         return 0
     samples = struct.unpack("<%dh" % (len(data) // 2), data)
     return math.sqrt(sum(s * s for s in samples) / len(samples))
+
+def _downsample(data, factor):
+    """Downsample 16-bit mono audio by `factor` (nearest-sample).
+
+    Vectorised with numpy when available: the index list is
+    int(i * factor) for i in range(n_out), exactly as the old
+    pure-Python loop computed it, so results are identical for
+    integer and non-integer factors alike (e.g. 44100 -> 16000
+    uses factor 2.75625, whose sample picks are irregular).
+    """
+    if factor == 1:
+        return data
+    if np is None:
+        return _downsample_py(data, factor)
+    samples = np.frombuffer(data, dtype="<i2")
+    n_out = int(len(samples) / factor)
+    if n_out <= 0:
+        return b""
+    idx = (np.arange(n_out, dtype=np.float64) * factor).astype(np.int64)
+    return samples[idx].tobytes()
+
+def _rms(data):
+    """RMS level of 16-bit mono audio (0-32768 scale)."""
+    if len(data) < 2:
+        return 0
+    if np is None:
+        return _rms_py(data)
+    samples = np.frombuffer(data, dtype="<i2").astype(np.float64)
+    return float(np.sqrt(np.mean(samples * samples)))
+
+# Holds the most recent utterance as WAV bytes in memory, set by
+# listen_and_record. transcribe_audio() reads from here instead of
+# from disk, so a turn never writes to (or reads from) the SD card.
+# None until the first recording; AUDIO_FILE is the fallback path.
+_AUDIO_WAV_BYTES = None
 
 def listen_and_record(stream, stream_rate):
     """Wait silently until speech starts, then record until ~1.5s of
     silence. Returns (path, record_seconds) -- record_seconds is the
     time from first speech to the end of the recording, not counting
     the idle wait beforehand. Prints nothing while waiting or recording."""
+    global _AUDIO_WAV_BYTES
     factor = stream_rate / SAMPLE_RATE
     # Each downsampled frame is FRAMES_PER_BUFFER / factor samples at 16 kHz.
     frame_seconds = (FRAMES_PER_BUFFER / factor) / SAMPLE_RATE
@@ -409,14 +556,36 @@ def listen_and_record(stream, stream_rate):
     # so Whisper doesn't chew through dead air.
     keep = last_speech + max(1, int(0.5 / frame_seconds)) + 1
     frames = frames[:keep]
-    with wave.open(AUDIO_FILE, "wb") as w:
+    # Build the WAV in memory instead of writing temp_input.wav to
+    # the SD card every turn. The return value is unchanged
+    # (AUDIO_FILE, record_seconds) -- AUDIO_FILE is now just the
+    # fallback name transcribe_audio() uses if the in-memory path
+    # ever fails.
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(SAMPLE_RATE)
         w.writeframes(b"".join(frames))
+    _AUDIO_WAV_BYTES = buf.getvalue()
     return AUDIO_FILE, time.time() - record_start
 
 def transcribe_audio():
+    """Transcribe the most recent utterance.
+
+    Uses the in-memory WAV bytes from listen_and_record (faster-whisper
+    accepts a file-like object). If that is unavailable, or the
+    in-memory transcribe fails, falls back to the temp file on disk.
+    Interface unchanged: no arguments, returns the recognised text.
+    """
+    if _AUDIO_WAV_BYTES is not None and len(_AUDIO_WAV_BYTES) > 44:
+        try:
+            segments, _ = stt.transcribe(
+                io.BytesIO(_AUDIO_WAV_BYTES), language="en", vad_filter=False
+            )
+            return " ".join([segment.text.strip() for segment in segments])
+        except Exception:
+            pass  # fall through to the on-disk file below
     if not os.path.exists(AUDIO_FILE) or os.path.getsize(AUDIO_FILE) <= 44:
         return ""
     segments, _ = stt.transcribe(AUDIO_FILE, language="en", vad_filter=False)
@@ -505,27 +674,62 @@ def play_thinking_sound():
     player.communicate(input=bytes(frames))
 
 def speak_text(text):
+    """Speak `text` through Piper + aplay, streaming.
+
+    The old version waited for Piper to synthesise the WHOLE reply
+    (communicate) before aplay played a single sample, so nothing
+    was heard until synthesis finished. Here Piper's stdout is
+    piped into aplay in 8 KB chunks, so playback starts while
+    synthesis is still running -- the reply is heard sooner and
+    the "speak" time in the timing line is now mostly playback.
+    Same voice (PIPER_MODEL_PATH) and same 22050 Hz rate.
+    """
     print(f"\nAssistant: {text}\n")
+    if not text:
+        return
     piper_process = subprocess.Popen(
         ["piper", "--model", PIPER_MODEL_PATH, "--output-raw"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     )
-    raw_pcm, _ = piper_process.communicate(input=text.encode('utf-8'))
-
     player = subprocess.Popen(
         ["aplay", "-r", "22050", "-f", "S16_LE", "-t", "raw", "-"],
-        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
-    player.communicate(input=raw_pcm)
+    try:
+        # Feed Piper its text, then close its stdin so it starts
+        # synthesising and producing audio on stdout.
+        piper_process.stdin.write(text.encode("utf-8"))
+        piper_process.stdin.close()
+        # Stream Piper's raw PCM into aplay as it arrives.
+        while True:
+            chunk = piper_process.stdout.read(8192)
+            if not chunk:
+                break
+            player.stdin.write(chunk)
+    except (BrokenPipeError, OSError):
+        # Piper died (bad model path?) or aplay went away (no audio
+        # device) -- nothing more to play; fall through to cleanup.
+        pass
+    finally:
+        # Close both stdins first, so neither child can block forever
+        # waiting for input, then reap both processes.
+        for proc_stdin in (piper_process.stdin, player.stdin):
+            try:
+                proc_stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+        player.wait()
+        piper_process.wait()
 
 if __name__ == "__main__":
     # PyAudio setup is where all the ALSA/JACK probing noise comes
     # from, so silence fd 2 just for that part.
     with _silence_stderr():
         pa = pyaudio.PyAudio()
-    mic_index = _find_mic_index(pa)
+    mic_index = _choose_mic_index(pa)
     if mic_index is None:
-        print("Could not find the USB mic by name. Waiting for it to appear...")
+        print("No input device found yet. Waiting for one to appear...")
         _list_input_devices(pa)
     result = None
     try:
